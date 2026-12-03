@@ -82,13 +82,20 @@ def unpack_envelope(envelope: Dict[str, str], key: bytes) -> bytes:
 
 def get_or_create_master_key(key_path: Path) -> bytes:
     """Load or generate a 32-byte master key for encrypted asset storage."""
-    if key_path.exists():
-        raw = key_path.read_text(encoding="utf-8").strip()
-        if len(raw) == 64:
-            return bytes.fromhex(raw)
+    alt_path = key_path.parent / "master.key"
+    for p in (key_path, alt_path):
+        if p.exists():
+            raw = p.read_text(encoding="utf-8").strip()
+            if len(raw) == 64:
+                return bytes.fromhex(raw)
     key = secrets.token_bytes(32)
-    key_path.parent.mkdir(parents=True, exist_ok=True)
-    key_path.write_text(key.hex(), encoding="utf-8")
+    try:
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        key_path.write_text(key.hex(), encoding="utf-8")
+        alt_path.write_text(key.hex(), encoding="utf-8")
+    except OSError:
+        # Read-only serverless filesystem (e.g. Vercel) without key file
+        pass
     return key
 
 

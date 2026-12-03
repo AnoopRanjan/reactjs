@@ -201,15 +201,19 @@ def test_vercel_config_and_serverless_mode(monkeypatch) -> None:
     import importlib
 
     vercel_cfg = json.loads((ROOT / "vercel.json").read_text(encoding="utf-8"))
-    assert vercel_cfg["builds"][0]["src"] == "app.py"
-    assert vercel_cfg["builds"][0]["use"] == "@vercel/python"
-    assert any(r["dest"] == "/app.py" for r in vercel_cfg["routes"])
+    assert any(r["destination"] == "/api/index" for r in vercel_cfg["rewrites"])
+    assert "api/index.py" in vercel_cfg["functions"]
 
     reqs = (ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert "matplotlib" not in reqs
+    assert "numpy" not in reqs
     assert "fastapi" in reqs
 
-    # Simulate Vercel serverless environment: deterministic keys & read-only root guard
+    # Verify api/index.py exports FastAPI `app`
+    api_mod = importlib.import_module("api.index")
+    assert api_mod.app is not None
+
+    # Simulate Vercel serverless environment: deterministic keys & missing-master-key fallback
     monkeypatch.setenv("VERCEL", "1")
     monkeypatch.setenv("PORTAL_SESSION_SECRET", "vercel-test-secret-0123456789abcdef")
     reloaded = importlib.reload(portal_app)
@@ -217,6 +221,16 @@ def test_vercel_config_and_serverless_mode(monkeypatch) -> None:
     reloaded2 = importlib.reload(portal_app)
     assert reloaded2.SESSION_KEY == k1
     assert reloaded2.MASK_SEED == m1
+
+    # Even if MASTER_KEY doesn't match .enc files on Vercel, /api/secure-asset/* falls back cleanly
+    reloaded2.MASTER_KEY = b"\x00" * 32
+    async def _check_fallback():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=reloaded2.app), base_url="http://test") as c:
+            r = await c.get("/api/secure-asset/app.js")
+            assert r.status_code == 200
+            pt = unpack_envelope(r.json(), reloaded2.SESSION_KEY)
+            assert b"renderModuleView" in pt
+    asyncio.run(_check_fallback())
 
     # Restore local mode cleanly after test
     monkeypatch.delenv("VERCEL", raising=False)

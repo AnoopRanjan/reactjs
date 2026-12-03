@@ -33,6 +33,7 @@ from crypto_shield import (
     encrypt_project_assets,
     get_or_create_master_key,
     mask_session_key,
+    pack_envelope,
     rewrap_for_session,
 )
 from rag_engine import ArchitectRAGEngine
@@ -88,8 +89,9 @@ app = FastAPI(
     version="1.0.0",
 )
 
-STATIC_DIR.mkdir(parents=True, exist_ok=True)
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+if not IS_VERCEL:
+    STATIC_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
 
 rag_engine = ArchitectRAGEngine(
     qa_db_path=QA_DB_PATH,
@@ -144,18 +146,31 @@ async def serve_index() -> HTMLResponse:
 
 @app.get("/api/secure-asset/{asset_name}")
 async def get_encrypted_asset(asset_name: str) -> JSONResponse:
-    allowed = {"styles.css", "app.js", "study_bundle.json", "readme.md"}
-    if asset_name not in allowed:
+    source_map = {
+        "styles.css": BASE_DIR / "src" / "styles.css",
+        "app.js": BASE_DIR / "src" / "app.js",
+        "study_bundle.json": DATA_DIR / "study_bundle.json",
+        "readme.md": README_PATH,
+    }
+    if asset_name not in source_map:
         raise HTTPException(status_code=404, detail="Unknown encrypted asset")
 
     enc_path = ENC_DIR / f"{asset_name}.enc"
     if not enc_path.exists() and not IS_VERCEL:
         encrypt_project_assets(BASE_DIR)
-    if not enc_path.exists():
-        raise HTTPException(status_code=404, detail="Encrypted asset not built yet")
 
-    wrapped = rewrap_for_session(enc_path, MASTER_KEY, SESSION_KEY, asset_name)
-    return JSONResponse(content=wrapped, headers={"Cache-Control": "no-store"})
+    if enc_path.exists():
+        try:
+            wrapped = rewrap_for_session(enc_path, MASTER_KEY, SESSION_KEY, asset_name)
+            return JSONResponse(content=wrapped, headers={"Cache-Control": "no-store"})
+        except ValueError:
+            pass
+
+    src_path = source_map[asset_name]
+    if src_path.exists():
+        wrapped = pack_envelope(src_path.read_bytes(), SESSION_KEY, asset_name)
+        return JSONResponse(content=wrapped, headers={"Cache-Control": "no-store"})
+    raise HTTPException(status_code=404, detail="Encrypted asset not built yet")
 
 
 @app.get("/api/readme")

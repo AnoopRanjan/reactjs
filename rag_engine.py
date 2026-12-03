@@ -24,7 +24,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus, unquote
 
 import httpx
-import numpy as np
 
 STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "could",
@@ -121,9 +120,8 @@ class ArchitectRAGEngine:
         self.study_bundle_path = study_bundle_path
         self.readme_path = readme_path
         self.docs: List[KnowledgeDoc] = []
-        self.vocab: Dict[str, int] = {}
-        self.idf: np.ndarray = np.array([])
-        self.tfidf_matrix: np.ndarray = np.zeros((0, 0), dtype=np.float32)
+        self.idf: Dict[str, float] = {}
+        self.doc_vectors: List[Dict[str, float]] = []
         self.doc_tokens: List[List[str]] = []
         self.avg_dl: float = 1.0
         self.stats: Dict[str, Any] = {"queries": 0, "json_hits": 0, "rag_hits": 0, "proxy_hits": 0, "learned_entries": 0}
@@ -244,12 +242,11 @@ class ArchitectRAGEngine:
 
         self.docs = docs
         if not docs:
-            self.vocab = {}
-            self.idf = np.array([])
-            self.tfidf_matrix = np.zeros((0, 0), dtype=np.float32)
+            self.idf = {}
+            self.doc_vectors = []
             return
 
-        # Build vocabulary and TF-IDF matrix
+        # Build sparse TF-IDF + BM25 normalized document vectors (zero NumPy dependency)
         self.doc_tokens = [tokenize(d.searchable_text()) for d in docs]
         self.avg_dl = max(1.0, sum(len(t) for t in self.doc_tokens) / len(self.doc_tokens))
 
@@ -258,70 +255,75 @@ class ArchitectRAGEngine:
             for tok in set(tokens):
                 df[tok] = df.get(tok, 0) + 1
 
-        # Keep terms appearing at least once; cap huge vocab cleanly if needed
-        self.vocab = {tok: i for i, tok in enumerate(df.keys())}
         n_docs = len(docs)
-        n_terms = len(self.vocab)
-        idf = np.zeros(n_terms, dtype=np.float32)
-        for tok, idx in self.vocab.items():
-            idf[idx] = math.log((n_docs + 1.0) / (df[tok] + 1.0)) + 1.0
-        self.idf = idf
+        self.idf = {tok: math.log((n_docs + 1.0) / (cnt + 1.0)) + 1.0 for tok, cnt in df.items()}
 
-        mat = np.zeros((n_docs, n_terms), dtype=np.float32)
-        for row_idx, tokens in enumerate(self.doc_tokens):
+        vectors: List[Dict[str, float]] = []
+        for tokens in self.doc_tokens:
             if not tokens:
+                vectors.append({})
                 continue
-            tf_counts: Dict[int, int] = {}
+            tf_counts: Dict[str, int] = {}
             for tok in tokens:
-                t_idx = self.vocab.get(tok)
-                if t_idx is not None:
-                    tf_counts[t_idx] = tf_counts.get(t_idx, 0) + 1
+                tf_counts[tok] = tf_counts.get(tok, 0) + 1
             dl_norm = 1.0 - 0.35 + 0.35 * (len(tokens) / self.avg_dl)
-            for t_idx, count in tf_counts.items():
-                # Sublinear BM25-like TF saturation
+            vec: Dict[str, float] = {}
+            sq_sum = 0.0
+            for tok, count in tf_counts.items():
                 tf_weight = (count * 2.2) / (count + 1.2 * dl_norm)
-                mat[row_idx, t_idx] = tf_weight * idf[t_idx]
-            norm = float(np.linalg.norm(mat[row_idx]))
-            if norm > 0:
-                mat[row_idx] /= norm
-        self.tfidf_matrix = mat
+                w = tf_weight * self.idf[tok]
+                vec[tok] = w
+                sq_sum += w * w
+            norm = math.sqrt(sq_sum)
+            if norm > 0.0:
+                inv_norm = 1.0 / norm
+                for tok in vec:
+                    vec[tok] *= inv_norm
+            vectors.append(vec)
+        self.doc_vectors = vectors
 
     def search_local(self, query: str, top_k: int = 5, section_filter: Optional[str] = None) -> List[Tuple[KnowledgeDoc, float]]:
-        """Retrieve top_k documents ranked by cosine similarity + exact title/tag boost."""
-        if not self.docs or self.tfidf_matrix.shape[0] == 0:
+        """Retrieve top_k documents ranked by sparse cosine similarity + exact title/tag boost."""
+        if not self.docs or not self.doc_vectors:
             return []
 
         q_tokens = tokenize(query)
         if not q_tokens:
             return []
 
-        q_vec = np.zeros(len(self.vocab), dtype=np.float32)
-        q_counts: Dict[int, int] = {}
+        q_counts: Dict[str, int] = {}
         for tok in q_tokens:
-            idx = self.vocab.get(tok)
-            if idx is not None:
-                q_counts[idx] = q_counts.get(idx, 0) + 1
-        for idx, cnt in q_counts.items():
-            q_vec[idx] = (1.0 + math.log(cnt)) * self.idf[idx]
+            if tok in self.idf:
+                q_counts[tok] = q_counts.get(tok, 0) + 1
+        if not q_counts:
+            return []
 
-        q_norm = float(np.linalg.norm(q_vec))
+        q_vec: Dict[str, float] = {}
+        q_sq = 0.0
+        for tok, cnt in q_counts.items():
+            w = (1.0 + math.log(cnt)) * self.idf[tok]
+            q_vec[tok] = w
+            q_sq += w * w
+        q_norm = math.sqrt(q_sq)
         if q_norm == 0.0:
             return []
-        q_vec /= q_norm
+        inv_q = 1.0 / q_norm
+        for tok in q_vec:
+            q_vec[tok] *= inv_q
 
-        sims = self.tfidf_matrix @ q_vec
         q_lower = query.lower()
+        q_words = [w for w in q_lower.split() if len(w) > 3]
         scored: List[Tuple[int, float]] = []
-        for idx, base_sim in enumerate(sims):
+        for idx, doc_vec in enumerate(self.doc_vectors):
             doc = self.docs[idx]
             if section_filter and section_filter != "all" and doc.section != section_filter:
                 continue
-            score = float(base_sim)
-            # Boost exact phrase / tag / title overlap
-            if doc.title and any(w in doc.title.lower() for w in q_lower.split() if len(w) > 3):
+            base_sim = sum(qw * doc_vec[tok] for tok, qw in q_vec.items() if tok in doc_vec)
+            score = base_sim
+            if doc.title and any(w in doc.title.lower() for w in q_words):
                 score += 0.04
             if doc.source == "json_db":
-                score += 0.015  # slight preference for structured Q&A DB
+                score += 0.015
             if score > 0.05:
                 scored.append((idx, min(0.99, score)))
 
